@@ -21,11 +21,12 @@ _INVOICE_NO_RE = re.compile(
 )
 _DATE_RE = re.compile(r"\b(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})\b")
 _TIME_RE = re.compile(r"\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b", re.IGNORECASE)
-_PG_NO_RE = re.compile(r"(?:pg|page)\s*(?:no)?\.?\s*[:\-]?\s*(\d{1,3})", re.IGNORECASE)
+_PG_NO_RE = re.compile(r"\b(?:pg|page)\s*(?:no\.?|[:\-])\s*(\d{1,3})\b", re.IGNORECASE)
 _PHONE_RE = re.compile(r"(?:\+91[\-\s]?)?([6-9]\d{9})\b")
 _DL_RE = re.compile(r"\b([A-Z0-9]{2,6}\d{2}[A-Z]?\d{4,}[A-Z0-9]*)\b")
 _SCHEME_RE = re.compile(r"^(\d{1,3})\s*\+\s*(\d{1,3})$")
 _EXPIRY_RE = re.compile(r"^(\d{1,2})[\/\-\.](\d{2,4})$")
+_EXPIRY_HSN_MERGED_RE = re.compile(r"^(\d{2}[\/\-\.]\d{2})(\d{4,8})$")
 _PACK_INLINE_RE = re.compile(r"\b(\d+\s*[\*xX]\s*\d+|\d+\s*['’]?[sS])\b")
 _NUM_RE = re.compile(r"[-+]?\d[\d,]*\.?\d*")
 
@@ -168,23 +169,27 @@ def _group_words_into_lines(words: list[OcrWord]) -> list[VisualLine]:
         return []
     heights = sorted(w.height for w in words if w.height > 0)
     median_h = heights[len(heights) // 2] if heights else 14.0
-    y_tol = max(6.0, median_h * 0.6)
+    # Tight enough to separate adjacent table rows even when a photo has slight tilt
+    y_tol = max(4.5, median_h * 0.45)
 
     sorted_words = sorted(words, key=lambda w: (w.cy, w.x1))
     lines: list[VisualLine] = []
 
     for word in sorted_words:
-        placed = False
-        for line in reversed(lines[-5:]):
-            if abs(word.cy - line.cy) <= y_tol:
-                line.words.append(word)
-                count = len(line.words)
-                line.cy = (line.cy * (count - 1) + word.cy) / count
-                line.y1 = min(line.y1, word.y1)
-                line.y2 = max(line.y2, word.y2)
-                placed = True
-                break
-        if not placed:
+        best_line: VisualLine | None = None
+        best_dist = y_tol + 1.0
+        for line in reversed(lines[-6:]):
+            dist = abs(word.cy - line.cy)
+            if dist <= y_tol and dist < best_dist:
+                best_dist = dist
+                best_line = line
+        if best_line is not None:
+            best_line.words.append(word)
+            count = len(best_line.words)
+            best_line.cy = (best_line.cy * (count - 1) + word.cy) / count
+            best_line.y1 = min(best_line.y1, word.y1)
+            best_line.y2 = max(best_line.y2, word.y2)
+        else:
             lines.append(VisualLine(cy=word.cy, y1=word.y1, y2=word.y2, words=[word]))
 
     for line in lines:
@@ -230,21 +235,19 @@ def _detect_table_header(lines: list[VisualLine]) -> tuple[int | None, dict[str,
     Returns (line_index, {col_key: (x_min, x_max)}).
     """
     best_idx: int | None = None
-    best_cols: dict[str, float] = {}
+    best_cols: dict[str, tuple[float, float, float]] = {}  # (cx, x1, x2)
 
     for idx, line in enumerate(lines):
-        cols_x: dict[str, float] = {}
-        # Expand boxes that contain multiple tokens (common in OCR)
+        cols_x: dict[str, tuple[float, float, float]] = {}
         for word in line.words:
-            # Handle merged "Item Name" as one unit first
             whole_key = _match_column_key(word.text)
             if whole_key and whole_key not in cols_x:
-                cols_x[whole_key] = word.cx
+                cols_x[whole_key] = (word.cx, word.x1, word.x2)
                 continue
             for part, cx in _split_multi_token_header_box(word):
                 key = _match_column_key(part)
                 if key and key not in cols_x:
-                    cols_x[key] = cx
+                    cols_x[key] = (cx, word.x1, word.x2)
 
         required_hits = sum(1 for k in ("batch", "exp", "qty", "mrp", "rate", "amount") if k in cols_x)
         if len(cols_x) >= 5 and required_hits >= 3 and len(cols_x) > len(best_cols):
@@ -254,11 +257,29 @@ def _detect_table_header(lines: list[VisualLine]) -> tuple[int | None, dict[str,
     if best_idx is None:
         return (None, {})
 
-    ordered = sorted(best_cols.items(), key=lambda kv: kv[1])
+    ordered = sorted(best_cols.items(), key=lambda kv: kv[1][0])
     bounds: dict[str, tuple[float, float]] = {}
-    for i, (key, cx) in enumerate(ordered):
-        left = 0.0 if i == 0 else (ordered[i - 1][1] + cx) / 2.0
-        right = float("inf") if i == len(ordered) - 1 else (cx + ordered[i + 1][1]) / 2.0
+    for i, (key, (cx, x1, x2)) in enumerate(ordered):
+        if i == 0:
+            left = 0.0
+        else:
+            prev_key, (prev_cx, _prev_x1, prev_x2) = ordered[i - 1]
+            # Item names are left-aligned right after the narrow Sn/Sr column,
+            # so place the boundary just past Sn's right edge instead of the wide midpoint.
+            if prev_key == "srNo" and key == "itemName":
+                left = prev_x2 + 12.0
+            else:
+                left = (prev_cx + cx) / 2.0
+
+        if i == len(ordered) - 1:
+            right = float("inf")
+        else:
+            next_key, (next_cx, _next_x1, _next_x2) = ordered[i + 1]
+            if key == "srNo" and next_key == "itemName":
+                right = x2 + 12.0
+            else:
+                right = (cx + next_cx) / 2.0
+
         bounds[key] = (left, right)
 
     return (best_idx, bounds)
@@ -359,9 +380,9 @@ def _extract_header_metadata(
         if pm:
             buyer.phone = pm.group(1)
         for bl in buyer_lines:
-            cleaned = re.sub(r"^\s*to\.?\s*", "", bl, flags=re.IGNORECASE).strip(" .")
+            cleaned = re.sub(r"^\s*to[\.,:;\-\s]+", "", bl, flags=re.IGNORECASE).strip(" .,:;")
             low_bl = cleaned.lower()
-            if not cleaned or any(k in low_bl for k in ("tax invoice", "invoice no", "pg no", "date", "time", "sales by", "gstin", "d.l", "pan:")):
+            if not cleaned or any(k in low_bl for k in ("tax invoice", "invoice no", "invoiceno", "pg no", "pgno", "date", "time", "sales by", "salesby", "gstin", "d.l", "pan:")):
                 continue
             if len(cleaned) >= 3:
                 buyer.name = cleaned
@@ -375,54 +396,68 @@ def _extract_totals(footer_lines: list[VisualLine]) -> ParsedTotals:
     for line in footer_lines:
         txt = line.text
         low = txt.lower()
+        compact = re.sub(r"\s+", "", low)
 
-        if "total product" in low:
-            m = re.search(r"total\s+product\s*[:\-]?\s*(\d+)", low)
+        if "totalproduct" in compact:
+            m = re.search(r"totalproduct[:\-]?(\d+)", compact)
             if m:
                 totals.totalProducts = int(m.group(1))
-        if "total qty" in low:
-            m = re.search(r"total\s+qty\s*[:\-]?\s*([\d,]+\.?\d*)", low)
+        if "totalqty" in compact:
+            m = re.search(r"totalqty[:\-]?([\d,]+\.?\d*)", compact)
             if m:
                 totals.totalQty = _parse_number(m.group(1))
 
-        if "total amount" in low:
+        if "totalamount" in compact:
             nums = [_parse_number(w.text) for w in line.words]
             vals = [n for n in nums if n is not None]
             if vals:
                 totals.subtotal = vals[-1]
-        elif "less discount" in low:
+        if "lessdiscount" in compact:
+            # Right-most value on the line (handles GST summary sharing same Y-line on the left)
             nums = [_parse_number(w.text) for w in line.words]
             vals = [n for n in nums if n is not None]
             if vals:
                 totals.discountAmount = abs(vals[-1])
-        elif "rounded off" in low or "round off" in low:
+        if "roundedoff" in compact or "roundoff" in compact:
             nums = [_parse_number(w.text) for w in line.words]
             vals = [n for n in nums if n is not None]
             if vals:
                 totals.roundOff = vals[-1]
-        elif "net amount" in low:
+        if "netamount" in compact:
             nums = [_parse_number(w.text) for w in line.words]
             vals = [n for n in nums if n is not None]
             if vals:
                 totals.netAmount = vals[-1]
-        elif "add cgst" in low or "total tax" in low:
+        if "addcgst" in compact:
             nums = [_parse_number(w.text) for w in line.words]
             vals = [n for n in nums if n is not None]
-            if vals and "add cgst" in low:
+            if vals:
                 totals.totalTax = vals[-1]
 
-    # Parse GST% summary row (e.g. "5   4823.32   120.58   120.58   0.00   241.16")
+    # Parse GST% summary row (may share same Y-line as "Less Discount" on the right side)
     for idx, line in enumerate(footer_lines):
-        low = line.text.lower()
-        if "taxable amt" in low and idx + 1 < len(footer_lines):
-            next_vals = [_parse_number(w.text) for w in footer_lines[idx + 1].words]
-            nums = [n for n in next_vals if n is not None]
+        header_compact = re.sub(r"\s+", "", line.text.lower())
+        if "taxableamt" in header_compact and idx + 1 < len(footer_lines):
+            # Limit to words left of any right-hand summary label (e.g. "Less Discount")
+            tax_header_words = [
+                w for w in line.words
+                if re.sub(r"\s+", "", w.text.lower()) in ("gst%", "taxableamt", "cgstamt", "sgstamt", "igstamt", "totaltax")
+            ]
+            max_tax_x = (max(w.x2 for w in tax_header_words) + 40.0) if tax_header_words else float("inf")
+            row_words = [w for w in footer_lines[idx + 1].words if w.cx <= max_tax_x]
+            nums = [n for n in (_parse_number(w.text) for w in row_words) if n is not None]
             if len(nums) >= 6:
                 totals.taxableAmount = nums[1]
                 totals.cgstAmount = nums[2]
                 totals.sgstAmount = nums[3]
                 totals.igstAmount = nums[4]
                 totals.totalTax = nums[5]
+            elif len(nums) == 5:
+                totals.taxableAmount = nums[0]
+                totals.cgstAmount = nums[1]
+                totals.sgstAmount = nums[2]
+                totals.igstAmount = nums[3]
+                totals.totalTax = nums[4]
             break
 
     # Cross-check totals math
@@ -461,8 +496,8 @@ def _validate_line_math(item: ParsedLineItem) -> None:
 
 
 def _is_footer_line(line: VisualLine) -> bool:
-    low = line.text.lower()
-    return any(phrase in low for phrase in _FOOTER_STOP_PHRASES)
+    compact = re.sub(r"\s+", "", line.text.lower())
+    return any(re.sub(r"\s+", "", phrase) in compact for phrase in _FOOTER_STOP_PHRASES)
 
 
 def _is_divider_row(text: str) -> bool:
@@ -577,6 +612,15 @@ def parse_page_words(page_number: int, words: list[OcrWord]) -> ParsedPage:
         sr_no = int(sr_num_val) if sr_num_val is not None and sr_num_val > 0 else None
 
         batch_clean = re.sub(r"\s+", "", batch_raw).upper() if batch_raw else None
+        hsn_raw = cell_text("hsn")
+        # Handle OCR merging adjacent Exp + HSN boxes (e.g. "03/283004", "09/27300490")
+        if exp_raw:
+            compact_exp = re.sub(r"\s+", "", exp_raw).upper().replace("O", "0")
+            merged_m = _EXPIRY_HSN_MERGED_RE.match(compact_exp)
+            if merged_m:
+                exp_raw = merged_m.group(1)
+                if not hsn_raw:
+                    hsn_raw = merged_m.group(2)
         exp_iso = _parse_expiry_to_iso(exp_raw)
         qty_val = _parse_number(qty_raw)
         free_raw = cell_text("free")
@@ -586,7 +630,7 @@ def parse_page_words(page_number: int, words: list[OcrWord]) -> ParsedPage:
         disc_val = _parse_number(cell_text("disc"))
         gst_val = _parse_number(cell_text("gst"))
         amt_val = _parse_number(amt_raw)
-        hsn_clean = re.sub(r"\D", "", cell_text("hsn") or "") or None
+        hsn_clean = re.sub(r"\D", "", hsn_raw or "") or None
 
         item_conf = round(
             sum(w.confidence for w in line.words) / max(1, len(line.words)),
