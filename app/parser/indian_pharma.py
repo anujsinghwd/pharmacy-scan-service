@@ -697,13 +697,23 @@ def parse_page_words(page_number: int, words: list[OcrWord]) -> ParsedPage:
     )
 
 
+def _normalize_invoice_key(inv_no: str) -> str:
+    """Normalize common OCR O/0 confusion inside invoice numbers for duplicate detection (e.g. TO00782 -> T000782)."""
+    upper = re.sub(r"[^A-Z0-9]", "", inv_no.upper())
+    return re.sub(r"(?<=[A-Z0-9])O(?=\d)|(?<=\d)O(?=[A-Z0-9])", "0", upper)
+
+
 def _normalize_bill_identity(page: ParsedPage) -> tuple[str, str]:
     supplier_id = (
         page.supplier.gstin
         or _normalize_token(page.supplier.name or "")
         or "unknown-supplier"
     ).upper()
-    inv_no = (page.invoice_number or f"PAGE-{page.page_number}").strip().upper()
+    inv_no = (
+        _normalize_invoice_key(page.invoice_number)
+        if page.invoice_number
+        else f"PAGE-{page.page_number}"
+    )
     return (supplier_id, inv_no)
 
 
