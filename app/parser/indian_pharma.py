@@ -16,7 +16,7 @@ from app.models import (
 
 _GSTIN_RE = re.compile(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d])\b", re.IGNORECASE)
 _INVOICE_NO_RE = re.compile(
-    r"(?:invoice|inv|bill|doc)\s*(?:no|num|#)?\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\/\-]{2,24})",
+    r"(?:invoice|inv|bill|doc)\s*(?:n[o0]|num|#)\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\/\-]{2,24})",
     re.IGNORECASE,
 )
 _DATE_RE = re.compile(r"\b(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})\b")

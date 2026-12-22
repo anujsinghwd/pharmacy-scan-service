@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     max_file_size_mb: int = 25
     max_pages: int = 30
     pdf_render_dpi: int = 220
+    ocr_engine: str = "rapidocr"
     ocr_lang: str = "en"
     ocr_use_gpu: bool = False
     allowed_origins: str = "http://localhost:4000"

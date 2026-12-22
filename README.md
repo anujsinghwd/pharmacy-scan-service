@@ -73,7 +73,11 @@ Endpoints exposed by the FastAPI daemon:
 - `GET /health`
 - `POST /v1/scan/purchase-bills` (`multipart/form-data` with field `file`)
 
-## Run Parser Math Tests (No PaddleOCR Download Needed)
+## Notes on OCR Engine
+- **Default (`OCR_ENGINE=rapidocr`):** Runs the exact same **PaddleOCR PP-OCRv4** models via **ONNX Runtime**. Recommended on **macOS Apple Silicon (ARM64)** and Linux CPU — initializes in ~0.1s, avoids `paddlepaddle 2.6.2` ARM64 CPU deadlocks, and uses much less RAM.
+- **Optional (`OCR_ENGINE=paddleocr`):** Native PaddlePaddle backend for Linux x86_64/GPU servers (uncomment `paddlepaddle` / `paddleocr` in `requirements.txt`).
+
+## Run Parser Math Tests
 
 ```bash
 python3 -m unittest discover -s tests -v

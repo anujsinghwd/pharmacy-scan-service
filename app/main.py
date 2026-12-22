@@ -1,6 +1,7 @@
 import secrets
 import time
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
@@ -49,7 +50,7 @@ def health() -> dict[str, object]:
     return {
         "status": "ok",
         "service": "pharmacy-scan-service",
-        "engine": "paddleocr",
+        "engine": ocr_engine.backend_name,
         "ocrInitialized": ocr_engine.is_initialized(),
         "ocrInitError": ocr_engine.init_error,
         "maxFileSizeMb": settings.max_file_size_mb,
@@ -84,7 +85,9 @@ async def scan_purchase_bills(file: UploadFile = File(...)) -> ScanBatchResponse
 
     t0 = time.perf_counter()
     try:
-        loaded_pages = extract_document_pages(file_bytes, content_type, filename)
+        loaded_pages = await run_in_threadpool(
+            extract_document_pages, file_bytes, content_type, filename
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
